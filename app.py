@@ -52,12 +52,44 @@ def airports() -> list:
     return sorted(p.name for p in DATA_DIR.iterdir() if (p / "events.parquet").exists()) if DATA_DIR.exists() else []
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_resource(show_spinner=False)
+def load_paths(path: str):
+    """Flight paths / PCPA points, kept small in memory (text columns as categories) and indexed by encounter.
+
+    cache_resource: one shared copy for all visitors (no copy per rerun), so the app stays far below the
+    1 GB memory limit of Streamlit Community Cloud."""
+    import pyarrow.parquet as pq
+    if not Path(path).exists():
+        return None
+    names = pq.read_schema(path).names
+    unused = {"vrate_fpm", "track_deg"}          # not drawn in the app
+    t = pq.read_table(path, columns=[c for c in names if c not in unused and not c.startswith("__")],
+                      read_dictionary=[c for c in ("event_id", "side", "callsign") if c in names])
+    df = t.to_pandas()
+    del t
+    for c in df.columns:
+        if df[c].dtype == "float64":
+            df[c] = df[c].astype("float32")
+    codes = df["event_id"].cat.codes.to_numpy()
+    order = np.argsort(codes, kind="stable")
+    df = df.iloc[order].reset_index(drop=True)
+    codes = codes[order]
+    cats = list(df["event_id"].cat.categories)
+    starts = np.searchsorted(codes, np.arange(len(cats)), "left")
+    ends = np.searchsorted(codes, np.arange(len(cats)), "right")
+    return df, {c: (int(a), int(b)) for c, a, b in zip(cats, starts, ends)}
+
+
 def load(airport: str):
+    ev, meta = load_events(airport)
+    d = DATA_DIR / airport
+    return ev, load_paths(str(d / "tracks.parquet")), load_paths(str(d / "points.parquet")), meta
+
+
+@st.cache_data(show_spinner=False)
+def load_events(airport: str):
     d = DATA_DIR / airport
     ev = pd.read_parquet(d / "events.parquet")
-    tr = pd.read_parquet(d / "tracks.parquet") if (d / "tracks.parquet").exists() else pd.DataFrame()
-    pt = pd.read_parquet(d / "points.parquet") if (d / "points.parquet").exists() else pd.DataFrame()
     meta = json.loads((d / "meta.json").read_text()) if (d / "meta.json").exists() else {}
     for m in METRICS:
         for suf in ("", "_min3", "_duration_s", "_points", "_max_consecutive"):
@@ -74,17 +106,18 @@ def load(airport: str):
         ev.get("min_current_vertical_ft"))
     ev["mean_alt_ft"] = ev[["altitude_1", "altitude_2"]].mean(axis=1)
     ev["pair"] = ev["callsign_1"].astype(str) + " / " + ev["callsign_2"].astype(str)
-    if not tr.empty:      # fast lookup of one encounter's paths
-        tr = tr.set_index("event_id").sort_index()
-    if not pt.empty:
-        pt = pt.set_index("event_id").sort_index()
-    return ev, tr, pt, meta
+    return ev, meta
 
 
-def rows_of(df: pd.DataFrame, eid: str) -> pd.DataFrame:
-    if df.empty or eid not in df.index:
+def rows_of(store, eid: str) -> pd.DataFrame:
+    if store is None or eid not in store[1]:
         return pd.DataFrame()
-    return df.loc[[eid]].reset_index()
+    a, b = store[1][eid]
+    out = store[0].iloc[a:b].copy()
+    for c in ("event_id", "side", "callsign"):
+        if c in out.columns:
+            out[c] = out[c].astype(str)
+    return out
 
 
 def flag_cols(sustained: bool) -> dict:
